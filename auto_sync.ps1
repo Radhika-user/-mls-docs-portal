@@ -36,24 +36,32 @@ $robocopyArgs = @(
     "/NDL",
     "/NJH",
     "/NJS",
-    "/XF", "~$*", "~*", "*.tmp"
+    "/XF", "~$*", "~*", "*.tmp", "Thumbs.db"
 )
 
 & robocopy.exe @robocopyArgs
 $roboExit = $LASTEXITCODE
 
-# 4. Check git status to see if anything changed
+# 4. Check git status to see if anything changed (additions, modifications, or deletions)
 Set-Location $repo
 $status = & $gitExe status --porcelain "sample_docs"
 
 if ($status) {
-    Write-Log "New/updated documents detected. Committing and pushing to GitHub..."
-    & $gitExe add sample_docs/
+    Write-Log "Document changes detected (add/update/delete). Committing and pushing to GitHub..."
+    & $gitExe add -A sample_docs
     & $gitExe commit -m "Auto-sync: updated procedures from network file server"
     $pushOutput = & $gitExe push origin main 2>&1
     Write-Log "Push complete: $pushOutput"
 } else {
-    Write-Log "Sync check OK: No new changes on file server."
+    # Retry push if a prior commit is still ahead of origin/main
+    $aheadCount = (& $gitExe rev-list --count origin/main..HEAD 2>$null)
+    if ([int]$aheadCount -gt 0) {
+        Write-Log "Found $aheadCount unpushed commit(s). Retrying push to GitHub..."
+        $pushOutput = & $gitExe push origin main 2>&1
+        Write-Log "Retry push complete: $pushOutput"
+    } else {
+        Write-Log "Sync check OK: No new changes on file server."
+    }
     if (Test-Path $logFile) {
         $lines = Get-Content $logFile -Tail 20
         Set-Content -Path $logFile -Value $lines

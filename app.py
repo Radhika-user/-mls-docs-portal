@@ -259,7 +259,7 @@ MIME_TYPES = {
 def get_mime_type(ext: str) -> str:
     return MIME_TYPES.get(ext.lower(), "application/octet-stream")
 
-@st.cache_data(ttl=30)
+@st.cache_data(ttl=15)
 def scan_documents_folder(base_path: str):
     if not os.path.exists(base_path):
         return []
@@ -330,7 +330,7 @@ def extract_element_images(elem, doc):
         pass
     return imgs
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, ttl=60)
 def parse_docx(file_path: str):
     if not DOCX_AVAILABLE:
         return {"error": "python-docx library is not installed."}
@@ -405,7 +405,7 @@ def parse_docx(file_path: str):
     except Exception as e:
         return {"error": str(e)}
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, ttl=60)
 def parse_excel(file_path: str):
     try:
         xl = pd.ExcelFile(file_path)
@@ -425,7 +425,7 @@ def parse_excel(file_path: str):
     except Exception as e:
         return {"error": str(e)}
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, ttl=60)
 def parse_pptx(file_path: str):
     if not PPTX_AVAILABLE:
         return {"error": "python-pptx library is not installed."}

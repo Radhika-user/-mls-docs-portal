@@ -13,7 +13,7 @@ set "DEST=C:\Users\karthik.padmanathan\mls_docs_portal\sample_docs"
 
 if exist "%SRC%" (
     echo Syncing latest files from network share to cloud package...
-    robocopy "%SRC%" "%DEST%" /MIR /FFT /Z /NP /NDL /NJH /NJS /XF ~$* ~* *.tmp
+    robocopy "%SRC%" "%DEST%" /MIR /FFT /Z /NP /NDL /NJH /NJS /XF ~$* ~* *.tmp Thumbs.db
     echo Network share sync complete.
 ) else (
     echo Note: Network share not reachable right now, pushing local files.
