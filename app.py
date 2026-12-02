@@ -157,12 +157,40 @@ st.markdown(f"""
     .badge-xls  {{ background-color: #FEFCE8; color: #A16207; border: 1px solid #FEF08A; }}
     .badge-pptx {{ background-color: #FEF2F2; color: #B91C1C; border: 1px solid #FECACA; }}
 
-    /* Streamlit Cloud Clean Interface: Hide MainMenu, Deploy/Status toolbar & Creator Avatar */
-    #MainMenu {{ visibility: hidden !important; display: none !important; }}
-    footer {{ visibility: hidden !important; display: none !important; }}
-    header [data-testid="stToolbar"] {{ visibility: hidden !important; display: none !important; }}
-    .stAppDeployButton {{ visibility: hidden !important; display: none !important; }}
-    [data-testid="stStatusWidget"] {{ visibility: hidden !important; display: none !important; }}
+    /* Streamlit Cloud Clean Interface: Hide MainMenu, Deploy/Status/ToolbarActions & Creator Avatar
+       IMPORTANT: Do NOT hide [data-testid="stToolbar"] itself, as [data-testid="stExpandSidebarButton"] lives inside it! */
+    #MainMenu,
+    [data-testid="stMainMenu"],
+    [data-testid="stToolbarActions"],
+    .stAppDeployButton,
+    [data-testid="stStatusWidget"],
+    footer {{
+        visibility: hidden !important;
+        display: none !important;
+    }}
+
+    /* Always keep sidebar collapse (<<) and expand (>>) buttons clearly visible */
+    [data-testid="stSidebarCollapseButton"],
+    [data-testid="stExpandSidebarButton"] {{
+        visibility: visible !important;
+        opacity: 1 !important;
+        display: flex !important;
+    }}
+    [data-testid="stSidebarCollapseButton"] button,
+    [data-testid="stExpandSidebarButton"] button {{
+        visibility: visible !important;
+        opacity: 1 !important;
+        color: #1E3A8A !important;
+        background-color: #FFFFFF !important;
+        border: 1px solid #CBD5E1 !important;
+        border-radius: 8px !important;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08) !important;
+    }}
+    [data-testid="stSidebarCollapseButton"] button:hover,
+    [data-testid="stExpandSidebarButton"] button:hover {{
+        background-color: #EFF6FF !important;
+        border-color: #1D4ED8 !important;
+    }}
 
     [data-testid="appCreatorAvatar"],
     div[class*="_profileContainer_"],
