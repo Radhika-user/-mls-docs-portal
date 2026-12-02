@@ -3,10 +3,18 @@ import io
 import time
 import shutil
 import base64
+import subprocess
+from urllib.parse import quote
 from datetime import datetime
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
+
+try:
+    import requests
+    REQUESTS_AVAILABLE = True
+except ImportError:
+    REQUESTS_AVAILABLE = False
 
 # Optional parsers
 try:
@@ -478,16 +486,99 @@ def parse_pptx(file_path: str):
         return {"error": str(e)}
 
 # ---------------------------------------------------------
-# Environment & Paths
+# Environment, Paths & GitHub Two-Way Sync
 # ---------------------------------------------------------
 SAMPLE_DOCS_DIR = os.path.join(os.path.dirname(__file__), "sample_docs")
 IS_CLOUD_MODE = not os.path.exists(DEFAULT_DOCS_ROOT)
+GITHUB_REPO = "Radhika-user/-mls-docs-portal"
+GITHUB_BRANCH = "main"
+
+def get_github_token() -> str:
+    """Safely read GITHUB_TOKEN from Streamlit secrets or environment."""
+    try:
+        if "GITHUB_TOKEN" in st.secrets:
+            return str(st.secrets["GITHUB_TOKEN"]).strip()
+    except Exception:
+        pass
+    return os.environ.get("GITHUB_TOKEN", "").strip()
+
+def github_sync_file(rel_path: str, content_bytes: bytes = None, delete: bool = False) -> tuple[bool, str]:
+    """Push an uploaded file or delete a file in GitHub sample_docs/ via REST API."""
+    token = get_github_token()
+    if not token:
+        return False, "no_token"
+    if not REQUESTS_AVAILABLE:
+        return False, "requests library is not installed."
+
+    repo_rel = "sample_docs/" + rel_path.replace(os.sep, "/").lstrip("/")
+    encoded_path = quote(repo_rel, safe="/")
+    api_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{encoded_path}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+    try:
+        # Look up existing file SHA (needed for updates and deletes)
+        get_resp = requests.get(api_url, headers=headers, params={"ref": GITHUB_BRANCH}, timeout=15)
+        existing_sha = get_resp.json().get("sha") if get_resp.status_code == 200 else None
+
+        if delete:
+            if get_resp.status_code == 404:
+                return True, "Removed from Cloud UI."
+            if not existing_sha:
+                return False, f"GitHub lookup failed ({get_resp.status_code})."
+            del_payload = {
+                "message": f"UI Delete: {rel_path.replace(os.sep, '/')}",
+                "sha": existing_sha,
+                "branch": GITHUB_BRANCH,
+            }
+            del_resp = requests.delete(api_url, headers=headers, json=del_payload, timeout=20)
+            if del_resp.status_code in (200, 204):
+                return True, "Synced deletion to GitHub & file server queue."
+            return False, f"GitHub delete error ({del_resp.status_code}): {del_resp.text[:150]}"
+        else:
+            put_payload = {
+                "message": f"UI Upload: {rel_path.replace(os.sep, '/')}",
+                "content": base64.b64encode(content_bytes).decode("ascii"),
+                "branch": GITHUB_BRANCH,
+            }
+            if existing_sha:
+                put_payload["sha"] = existing_sha
+            put_resp = requests.put(api_url, headers=headers, json=put_payload, timeout=30)
+            if put_resp.status_code in (200, 201):
+                return True, "Synced upload to GitHub & file server queue."
+            return False, f"GitHub upload error ({put_resp.status_code}): {put_resp.text[:150]}"
+    except Exception as exc:
+        return False, f"GitHub sync failed: {exc}"
+
+def trigger_local_sync():
+    """Trigger background auto_sync.ps1 when running locally on Windows."""
+    sync_script = os.path.join(os.path.dirname(__file__), "auto_sync.ps1")
+    if os.name == "nt" and os.path.exists(sync_script):
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen(
+                ["powershell.exe", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", sync_script],
+                creationflags=creationflags,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
 
 # ---------------------------------------------------------
 # State Management
 # ---------------------------------------------------------
 if "selected_file_path" not in st.session_state:
     st.session_state["selected_file_path"] = None
+if "confirm_delete_path" not in st.session_state:
+    st.session_state["confirm_delete_path"] = None
+if "uploader_key" not in st.session_state:
+    st.session_state["uploader_key"] = 0
+if "last_action_msg" not in st.session_state:
+    st.session_state["last_action_msg"] = None
 
 def select_document(file_path):
     st.session_state["selected_file_path"] = file_path
@@ -569,7 +660,7 @@ if search_term and search_term.strip():
     ]
 
 # Display filter count & reset button
-col_cnt, col_rst = st.sidebar.columns([2, 1])
+col_cnt, col_rst = st.sidebar.columns([1.6, 1.1])
 with col_cnt:
     st.caption(f"**{len(filtered_files)}** of {len(all_files)} documents")
 with col_rst:
@@ -590,22 +681,70 @@ with st.sidebar.expander("📤 Upload New Document", expanded=False):
     uploaded_file = st.file_uploader(
         "Select document to add:",
         type=["docx", "xlsx", "xls", "pptx", "pdf", "txt"],
-        key="sidebar_doc_uploader"
+        key=f"sidebar_doc_uploader_{st.session_state['uploader_key']}"
     )
-    existing_cats = sorted(list({f["category"] for f in all_files}))
-    upload_cat = st.selectbox("Category:", ["General Procedures"] + existing_cats, key="upload_cat_sel")
-    
+
+    # Use actual folders in docs_root (never inject a fake "General Procedures" default)
+    actual_folders = sorted(
+        [d for d in os.listdir(docs_root) if os.path.isdir(os.path.join(docs_root, d)) and not d.startswith(".")]
+    ) if os.path.exists(docs_root) else []
+    folder_options = actual_folders + ["Root Procedures & SOPs", "➕ Create New Folder..."]
+
+    default_upload_idx = 0
+    if selected_cat in folder_options:
+        default_upload_idx = folder_options.index(selected_cat)
+
+    upload_cat = st.selectbox(
+        "Target Category Folder:",
+        folder_options,
+        index=default_upload_idx,
+        key="upload_cat_sel"
+    )
+
+    new_folder_name = ""
+    if upload_cat == "➕ Create New Folder...":
+        new_folder_name = st.text_input("New Folder Name:", placeholder="e.g. Automation", key="new_upload_folder_name").strip()
+
     if uploaded_file is not None:
-        if st.button("💾 Save to Portal", type="primary", key="save_uploaded_doc_btn", width="stretch"):
+        if upload_cat == "Root Procedures & SOPs":
+            target_cat_dir = docs_root
+            target_label = "Root Procedures & SOPs"
+        elif upload_cat == "➕ Create New Folder...":
+            clean_new = os.path.basename(new_folder_name)
+            target_cat_dir = os.path.join(docs_root, clean_new) if clean_new else ""
+            target_label = clean_new or "(enter folder name)"
+        else:
             target_cat_dir = os.path.join(docs_root, upload_cat)
-            os.makedirs(target_cat_dir, exist_ok=True)
-            saved_dest = os.path.join(target_cat_dir, uploaded_file.name)
-            with open(saved_dest, "wb") as f_save:
-                f_save.write(uploaded_file.getbuffer())
-            scan_documents_folder.clear()
-            st.success(f"✅ Added {uploaded_file.name}!")
-            time.sleep(1)
-            st.rerun()
+            target_label = upload_cat
+
+        st.caption(f"📁 Saving to: **{target_label}**")
+
+        if st.button("💾 Save to Portal", type="primary", key="save_uploaded_doc_btn", width="stretch"):
+            if upload_cat == "➕ Create New Folder..." and not new_folder_name:
+                st.error("Please enter a new folder name.")
+            else:
+                os.makedirs(target_cat_dir, exist_ok=True)
+                saved_dest = os.path.join(target_cat_dir, uploaded_file.name)
+                file_bytes = bytes(uploaded_file.getbuffer())
+                with open(saved_dest, "wb") as f_save:
+                    f_save.write(file_bytes)
+
+                rel_saved = os.path.relpath(saved_dest, docs_root)
+                if is_cloud_mode:
+                    ok_gh, gh_msg = github_sync_file(rel_saved, content_bytes=file_bytes, delete=False)
+                    if ok_gh:
+                        st.session_state["last_action_msg"] = ("success", f"✅ Added **{uploaded_file.name}** to **{target_label}** and synced to GitHub (will replicate to the office folder within 5 min).")
+                    elif gh_msg == "no_token":
+                        st.session_state["last_action_msg"] = ("warning", f"✅ Added **{uploaded_file.name}** to **{target_label}** in Cloud UI. To replicate Cloud uploads back to GitHub & `\\\\pfbafileserver`, add `GITHUB_TOKEN` in Streamlit Cloud Secrets.")
+                    else:
+                        st.session_state["last_action_msg"] = ("warning", f"✅ Added **{uploaded_file.name}** locally in Cloud UI, but GitHub sync failed: {gh_msg}")
+                else:
+                    trigger_local_sync()
+                    st.session_state["last_action_msg"] = ("success", f"✅ Saved **{uploaded_file.name}** directly to `{saved_dest}` and queued Cloud sync.")
+
+                scan_documents_folder.clear()
+                st.session_state["uploader_key"] += 1
+                st.rerun()
 
 st.sidebar.markdown("---")
 
@@ -652,6 +791,16 @@ if active_doc is None:
 
     st.markdown("---")
 
+    # Show feedback from recent upload/delete action
+    if st.session_state.get("last_action_msg"):
+        msg_kind, msg_text = st.session_state.pop("last_action_msg")
+        if msg_kind == "success":
+            st.success(msg_text)
+        elif msg_kind == "warning":
+            st.warning(msg_text)
+        else:
+            st.info(msg_text)
+
     # If filters applied, show active filter notice
     is_filtered = (selected_cat != "All Categories") or (allowed_exts is not None) or (bool(search_term and search_term.strip()))
     if is_filtered:
@@ -664,11 +813,12 @@ if active_doc is None:
         filtered_categories = sorted(list({f["category"] for f in filtered_files}))
         for cat in filtered_categories:
             cat_docs = [f for f in filtered_files if f["category"] == cat]
-            
-            with st.expander(f"📁 **{cat}** — ({len(cat_docs)} documents)", expanded=True if is_filtered else False):
+            has_pending_del = any(st.session_state.get("confirm_delete_path") == d["full_path"] for d in cat_docs)
+
+            with st.expander(f"📁 **{cat}** — ({len(cat_docs)} documents)", expanded=True if (is_filtered or has_pending_del) else False):
                 for doc in cat_docs:
-                    c_badge, c_title, c_size, c_btn = st.columns([1, 6, 2, 2])
-                    
+                    c_badge, c_title, c_size, c_view, c_del = st.columns([0.9, 5.2, 1.4, 1.5, 1.4])
+
                     with c_badge:
                         ext_tag = doc['ext'][1:].upper()
                         st.markdown(f"<span class='badge badge-{doc['ext'][1:]}'>{ext_tag}</span>", unsafe_allow_html=True)
@@ -679,10 +829,57 @@ if active_doc is None:
                             st.caption(f"{doc['size_mb']:.1f} MB")
                         else:
                             st.caption(f"{doc['size_kb']:.1f} KB")
-                    with c_btn:
-                        if st.button("📖 View Doc", key=f"main_view_{doc['full_path']}", width="stretch"):
+                    with c_view:
+                        if st.button("📖 View", key=f"main_view_{doc['full_path']}", width="stretch"):
+                            st.session_state["confirm_delete_path"] = None
                             select_document(doc["full_path"])
                             st.rerun()
+                    with c_del:
+                        if st.button("🗑️ Delete", key=f"main_del_{doc['full_path']}", width="stretch"):
+                            st.session_state["confirm_delete_path"] = doc["full_path"]
+                            st.rerun()
+
+                    if st.session_state.get("confirm_delete_path") == doc["full_path"]:
+                        conf_msg_col, conf_yes_col, conf_no_col = st.columns([6, 2, 2])
+                        with conf_msg_col:
+                            st.warning(f"Delete **{doc['name']}** from **{doc['category']}**?")
+                        with conf_yes_col:
+                            if st.button("✅ Confirm", key=f"confirm_del_yes_{doc['full_path']}", type="primary", width="stretch"):
+                                try:
+                                    if os.path.exists(doc["full_path"]):
+                                        os.remove(doc["full_path"])
+                                    # Clean up empty non-root folder (e.g. accidental General Procedures)
+                                    parent_dir = os.path.dirname(doc["full_path"])
+                                    if os.path.abspath(parent_dir) != os.path.abspath(docs_root) and os.path.isdir(parent_dir) and not os.listdir(parent_dir):
+                                        os.rmdir(parent_dir)
+
+                                    if st.session_state.get("selected_file_path") == doc["full_path"]:
+                                        st.session_state["selected_file_path"] = None
+
+                                    if is_cloud_mode:
+                                        ok_gh, gh_msg = github_sync_file(doc["rel_path"], delete=True)
+                                        if ok_gh:
+                                            st.session_state["last_action_msg"] = ("success", f"🗑️ Deleted **{doc['name']}** ({gh_msg})")
+                                        elif gh_msg == "no_token":
+                                            st.session_state["last_action_msg"] = ("warning", f"🗑️ Deleted **{doc['name']}** from Cloud UI. Note: Add `GITHUB_TOKEN` in Streamlit Cloud Secrets to sync deletions back to GitHub & `\\\\pfbafileserver`.")
+                                        else:
+                                            st.session_state["last_action_msg"] = ("warning", f"🗑️ Deleted **{doc['name']}** from Cloud UI, but GitHub sync failed: {gh_msg}")
+                                    else:
+                                        trigger_local_sync()
+                                        st.session_state["last_action_msg"] = ("success", f"🗑️ Deleted **{doc['name']}** from `{doc['full_path']}` and queued Cloud sync.")
+
+                                    st.session_state["confirm_delete_path"] = None
+                                    scan_documents_folder.clear()
+                                    parse_docx.clear()
+                                    parse_excel.clear()
+                                    parse_pptx.clear()
+                                except Exception as del_err:
+                                    st.error(f"Could not delete file: {del_err}")
+                                st.rerun()
+                        with conf_no_col:
+                            if st.button("❌ Cancel", key=f"confirm_del_no_{doc['full_path']}", width="stretch"):
+                                st.session_state["confirm_delete_path"] = None
+                                st.rerun()
 
 else:
     # -----------------------------------------------------
