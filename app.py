@@ -177,6 +177,7 @@ st.markdown(f"""
         display: flex !important;
     }}
     [data-testid="stSidebarCollapseButton"] button,
+    button[data-testid="stExpandSidebarButton"],
     [data-testid="stExpandSidebarButton"] button {{
         visibility: visible !important;
         opacity: 1 !important;
@@ -187,6 +188,7 @@ st.markdown(f"""
         box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08) !important;
     }}
     [data-testid="stSidebarCollapseButton"] button:hover,
+    button[data-testid="stExpandSidebarButton"]:hover,
     [data-testid="stExpandSidebarButton"] button:hover {{
         background-color: #EFF6FF !important;
         border-color: #1D4ED8 !important;
