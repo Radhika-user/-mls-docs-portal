@@ -592,6 +592,10 @@ def verify_admin_credentials(username: str, password: str, is_cloud: bool) -> tu
     norm_user = (username or "").strip().lower()
     if "\\" in norm_user:
         norm_user = norm_user.split("\\", 1)[1].strip()
+    if "@" in norm_user:
+        norm_user = norm_user.split("@", 1)[0].strip()
+    if not norm_user:
+        return False, "Please enter Admin Username: karthik.padmanathan."
     if norm_user != ALLOWED_ADMIN_USER:
         return False, "Access denied: Delete permission is restricted to Karthik.padmanathan."
     if not password:
@@ -818,7 +822,7 @@ with st.sidebar.expander("🔐 Admin Access", expanded=False):
         if is_cloud_mode and not get_admin_secret():
             st.info("Set `ADMIN_PASSWORD` in Streamlit Cloud Secrets to enable Admin unlock.")
         with st.form("admin_unlock_form"):
-            adm_user = st.text_input("Admin Username:", placeholder="karthik.padmanathan", key="adm_user_input")
+            adm_user = st.text_input("Admin Username:", value=ALLOWED_ADMIN_USER, key="adm_user_input")
             adm_pass = st.text_input("Password:", type="password", placeholder="Enter admin / Windows password", key="adm_pass_input")
             if st.form_submit_button("🔓 Unlock Delete Access", width="stretch", type="primary"):
                 ok_adm, adm_msg = verify_admin_credentials(adm_user, adm_pass, is_cloud_mode)
