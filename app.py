@@ -1,5 +1,6 @@
 import os
 import io
+import hmac
 import time
 import shutil
 import base64
@@ -9,6 +10,12 @@ from datetime import datetime
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
+
+try:
+    import win32security
+    WIN32_AUTH_AVAILABLE = True
+except ImportError:
+    WIN32_AUTH_AVAILABLE = False
 
 try:
     import requests
@@ -568,6 +575,51 @@ def trigger_local_sync():
         except Exception:
             pass
 
+ALLOWED_ADMIN_USER = "karthik.padmanathan"
+ALLOWED_ADMIN_DOMAIN = "OCNHOU"
+
+def get_admin_secret() -> str:
+    """Safely read ADMIN_PASSWORD from Streamlit secrets or environment."""
+    try:
+        if "ADMIN_PASSWORD" in st.secrets:
+            return str(st.secrets["ADMIN_PASSWORD"]).strip()
+    except Exception:
+        pass
+    return os.environ.get("ADMIN_PASSWORD", "").strip()
+
+def verify_admin_credentials(username: str, password: str, is_cloud: bool) -> tuple[bool, str]:
+    """Allow delete access only for Karthik.padmanathan after password verification."""
+    norm_user = (username or "").strip().lower()
+    if "\\" in norm_user:
+        norm_user = norm_user.split("\\", 1)[1].strip()
+    if norm_user != ALLOWED_ADMIN_USER:
+        return False, "Access denied: Delete permission is restricted to Karthik.padmanathan."
+    if not password:
+        return False, "Please enter your password."
+
+    admin_secret = get_admin_secret()
+    if admin_secret:
+        if hmac.compare_digest(password, admin_secret):
+            return True, "Admin delete access unlocked."
+        if is_cloud:
+            return False, "Incorrect admin password."
+
+    if not is_cloud and WIN32_AUTH_AVAILABLE:
+        try:
+            token = win32security.LogonUser(
+                ALLOWED_ADMIN_USER,
+                ALLOWED_ADMIN_DOMAIN,
+                password,
+                win32security.LOGON32_LOGON_NETWORK,
+                win32security.LOGON32_PROVIDER_DEFAULT,
+            )
+            token.Close()
+            return True, "Windows Admin delete access unlocked."
+        except Exception:
+            return False, "Incorrect Windows password for Karthik.padmanathan."
+
+    return False, "Admin password is not configured. Add ADMIN_PASSWORD in Streamlit Cloud Secrets."
+
 # ---------------------------------------------------------
 # State Management
 # ---------------------------------------------------------
@@ -579,6 +631,10 @@ if "uploader_key" not in st.session_state:
     st.session_state["uploader_key"] = 0
 if "last_action_msg" not in st.session_state:
     st.session_state["last_action_msg"] = None
+if "is_admin" not in st.session_state:
+    st.session_state["is_admin"] = False
+if "admin_user" not in st.session_state:
+    st.session_state["admin_user"] = None
 
 def select_document(file_path):
     st.session_state["selected_file_path"] = file_path
@@ -746,6 +802,34 @@ with st.sidebar.expander("📤 Upload New Document", expanded=False):
                 st.session_state["uploader_key"] += 1
                 st.rerun()
 
+# ---------------------------------------------------------
+# Admin Unlock (Delete Permission Restricted to Karthik.padmanathan)
+# ---------------------------------------------------------
+with st.sidebar.expander("🔐 Admin Access", expanded=False):
+    if st.session_state.get("is_admin"):
+        st.success(f"🛡️ Admin Active: **{st.session_state.get('admin_user')}**")
+        if st.button("🔒 Lock Admin Mode", key="lock_admin_btn", width="stretch"):
+            st.session_state["is_admin"] = False
+            st.session_state["admin_user"] = None
+            st.session_state["confirm_delete_path"] = None
+            st.rerun()
+    else:
+        st.caption("Delete access is restricted to **Karthik.padmanathan**.")
+        if is_cloud_mode and not get_admin_secret():
+            st.info("Set `ADMIN_PASSWORD` in Streamlit Cloud Secrets to enable Admin unlock.")
+        with st.form("admin_unlock_form"):
+            adm_user = st.text_input("Admin Username:", placeholder="karthik.padmanathan", key="adm_user_input")
+            adm_pass = st.text_input("Password:", type="password", placeholder="Enter admin / Windows password", key="adm_pass_input")
+            if st.form_submit_button("🔓 Unlock Delete Access", width="stretch", type="primary"):
+                ok_adm, adm_msg = verify_admin_credentials(adm_user, adm_pass, is_cloud_mode)
+                if ok_adm:
+                    st.session_state["is_admin"] = True
+                    st.session_state["admin_user"] = ALLOWED_ADMIN_USER
+                    st.toast(adm_msg, icon="🔓")
+                    st.rerun()
+                else:
+                    st.error(adm_msg)
+
 st.sidebar.markdown("---")
 
 # ---------------------------------------------------------
@@ -811,13 +895,18 @@ if active_doc is None:
     else:
         # Group filtered files by category
         filtered_categories = sorted(list({f["category"] for f in filtered_files}))
+        is_admin_user = bool(st.session_state.get("is_admin"))
         for cat in filtered_categories:
             cat_docs = [f for f in filtered_files if f["category"] == cat]
-            has_pending_del = any(st.session_state.get("confirm_delete_path") == d["full_path"] for d in cat_docs)
+            has_pending_del = is_admin_user and any(st.session_state.get("confirm_delete_path") == d["full_path"] for d in cat_docs)
 
             with st.expander(f"📁 **{cat}** — ({len(cat_docs)} documents)", expanded=True if (is_filtered or has_pending_del) else False):
                 for doc in cat_docs:
-                    c_badge, c_title, c_size, c_view, c_del = st.columns([0.9, 5.2, 1.4, 1.5, 1.4])
+                    if is_admin_user:
+                        c_badge, c_title, c_size, c_view, c_del = st.columns([0.9, 5.2, 1.4, 1.5, 1.4])
+                    else:
+                        c_badge, c_title, c_size, c_view = st.columns([0.9, 5.8, 1.5, 1.8])
+                        c_del = None
 
                     with c_badge:
                         ext_tag = doc['ext'][1:].upper()
@@ -834,17 +923,21 @@ if active_doc is None:
                             st.session_state["confirm_delete_path"] = None
                             select_document(doc["full_path"])
                             st.rerun()
-                    with c_del:
-                        if st.button("🗑️ Delete", key=f"main_del_{doc['full_path']}", width="stretch"):
-                            st.session_state["confirm_delete_path"] = doc["full_path"]
-                            st.rerun()
+                    if is_admin_user and c_del is not None:
+                        with c_del:
+                            if st.button("🗑️ Delete", key=f"main_del_{doc['full_path']}", width="stretch"):
+                                st.session_state["confirm_delete_path"] = doc["full_path"]
+                                st.rerun()
 
-                    if st.session_state.get("confirm_delete_path") == doc["full_path"]:
+                    if is_admin_user and st.session_state.get("confirm_delete_path") == doc["full_path"]:
                         conf_msg_col, conf_yes_col, conf_no_col = st.columns([6, 2, 2])
                         with conf_msg_col:
                             st.warning(f"Delete **{doc['name']}** from **{doc['category']}**?")
                         with conf_yes_col:
                             if st.button("✅ Confirm", key=f"confirm_del_yes_{doc['full_path']}", type="primary", width="stretch"):
+                                if not st.session_state.get("is_admin"):
+                                    st.error("Admin authorization required.")
+                                    st.stop()
                                 try:
                                     if os.path.exists(doc["full_path"]):
                                         os.remove(doc["full_path"])
